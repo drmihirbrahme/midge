@@ -1,4 +1,6 @@
 midged
+midged_*
+*.dSYM/
 *.o
 .test-tmp/
 models/

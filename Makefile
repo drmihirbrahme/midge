@@ -36,7 +36,7 @@ test: midged
 clean:
 	rm -f midged
 
-.PHONY: all test test-mlx test-server test-ui clean
+.PHONY: all test test-mlx test-server test-ui test-malformed clean
 
 test-mlx: midged
 	python3 tools/validate_mlx.py
@@ -46,3 +46,6 @@ test-server: midged
 
 test-ui:
 	python3 tools/validate_ui.py
+
+test-malformed: midged
+	python3 tools/validate_malformed.py

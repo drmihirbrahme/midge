@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = os.path.join(ROOT, ".test-tmp")
@@ -55,6 +56,11 @@ def free_port():
 
 
 
+# --upstream now refuses to start without --api-key: an anonymous server
+# that can spend a cloud key was the finding, so the tests carry one.
+RELAY_KEY = "test-relay-key"
+
+
 def relay_tests(model_dir, opts):
     up_port, hy_port = free_port(), free_port()
     upstream = subprocess.Popen(
@@ -64,7 +70,8 @@ def relay_tests(model_dir, opts):
     hybrid = subprocess.Popen(
         [sys.executable, os.path.join(ROOT, "tools/serve.py"), model_dir,
          "--port", str(hy_port), "--ctx", "640", "--backend", opts.backend,
-         "--upstream", f"http://127.0.0.1:{up_port}/v1", "--route", "auto"],
+         "--upstream", f"http://127.0.0.1:{up_port}/v1", "--route", "auto",
+         "--api-key", RELAY_KEY],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for p in (up_port, hy_port):
@@ -74,12 +81,23 @@ def relay_tests(model_dir, opts):
                    "messages": [{"role": "system", "content": "s"},
                                 {"role": "user", "content": "hi"}]}
 
-        def post(extra):
+        def post(extra, key=RELAY_KEY):
+            hdrs = {"Content-Type": "application/json"}
+            if key:
+                hdrs["Authorization"] = "Bearer " + key
             rq = urllib.request.Request(hb,
-                data=json.dumps({**basemsg, **extra}).encode(),
-                headers={"Content-Type": "application/json"})
+                data=json.dumps({**basemsg, **extra}).encode(), headers=hdrs)
             r = urllib.request.urlopen(rq, timeout=120)
             return r.headers, r.read()
+
+        # the key is enforced, and no CORS header is offered by default
+        for bad in (None, "wrong-key"):
+            try:
+                post({}, key=bad)
+                raise AssertionError(f"unauthenticated request accepted (key={bad!r})")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, f"expected 401, got {e.code}"
+        print("[validate_server] api key enforced (401 without/with wrong key)  OK")
 
         h, raw = post({})                      # auto -> relayed to "cloud"
         d = json.loads(raw)
@@ -88,6 +106,8 @@ def relay_tests(model_dir, opts):
 
         h, raw = post({"midge_route": "local"})  # per-request local override
         assert json.loads(raw)["midge_served_by"] == "local"
+        assert "Access-Control-Allow-Origin" not in h, \
+            "CORS must be off unless --cors-origin is given"
 
         h, raw = post({"stream": True})        # streamed relay passthrough
         assert h["X-Midge-Route"] == "cloud"
@@ -105,13 +125,14 @@ def relay_tests(model_dir, opts):
             [sys.executable, os.path.join(ROOT, "tools/serve.py"), model_dir,
              "--port", str(bh_port), "--ctx", "640", "--backend", opts.backend,
              "--upstream", "http://10.255.255.1:9/v1",
-             "--upstream-timeout", "2", "--route", "auto"],
+             "--upstream-timeout", "2", "--route", "auto",
+             "--api-key", RELAY_KEY],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             wait_health(bh_port)
             from openai import OpenAI as _OA
-            bc = _OA(base_url=f"http://127.0.0.1:{bh_port}/v1", api_key="x",
-                     timeout=120)
+            bc = _OA(base_url=f"http://127.0.0.1:{bh_port}/v1",
+                     api_key=RELAY_KEY, timeout=120)
             t0 = time.time()
             r = bc.chat.completions.create(model="m", max_tokens=4,
                 temperature=0, messages=[{"role": "user", "content": "hi"}])

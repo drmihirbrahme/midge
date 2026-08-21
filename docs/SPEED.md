@@ -30,7 +30,8 @@ disk deciding how close you get to that when cold.
 ```bash
 ./midge serve models/gpt-oss-20b \
   --upstream https://api.your-provider.com/v1 \
-  --upstream-key $KEY --upstream-model gpt-oss-120b --route auto
+  --upstream-key $KEY --upstream-model gpt-oss-120b --route auto \
+  --api-key $MIDGE_KEY
 ```
 
 **What this is and isn't.** Hybrid mode does not make local inference
@@ -39,6 +40,11 @@ upstream is whatever you point it at: a paid API provider (costs their
 prices), a provider's free tier, or — completely free — **your own
 second machine**: a gaming PC or workstation on your LAN running midge
 (or any OpenAI-compatible server) serves as the "cloud" for your laptop.
+
+`--api-key` is mandatory with `--upstream`: it is what stops anything
+else on the machine — including a web page open in your browser — from
+relaying through your paid account. Clients may pin an individual request
+to `"midge_route": "local"`, but cannot force the cloud route.
 
 **Zero-callout guarantee.** Without `--upstream`, midge makes no network
 requests at all while serving — there is no telemetry, no phoning home,
