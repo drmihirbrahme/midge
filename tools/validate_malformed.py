@@ -76,10 +76,23 @@ def raw_header_len(value: int, truncate_to: int | None = None):
 
 
 def deep_nesting(levels: int = 100_000):
+    """Splice a deeply nested array into the header as raw text.
+
+    Building the structure as a Python object first (json.loads on
+    "["*N) blows Python's own recursion limit before the fixture is even
+    written — which is the point of the case, but in the wrong process.
+    Emitting the text directly keeps the deep nesting entirely on the
+    engine's side of the fence, and works on every Python version.
+    """
     def apply(path):
         hdr, data = read_container(path)
-        hdr["junk"] = json.loads("[" * levels + "]" * levels)
-        write_container(path, hdr, data)
+        hj = json.dumps(hdr)
+        assert hj.endswith("}")
+        hj = hj[:-1] + ',"junk":' + "[" * levels + "]" * levels + "}"
+        b = hj.encode()
+        out = struct.pack("<Q", len(b)) + b
+        out += b"\0" * (align64(len(out)) - len(out))
+        open(path, "wb").write(out + data)
     return apply
 
 
