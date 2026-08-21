@@ -2,6 +2,9 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,6 +16,8 @@ jobs:
         run: make
       - name: validate C engine (vs NumPy reference, all dtypes)
         run: make test
+      - name: validate malformed-container handling
+        run: make test-malformed
       - name: validate OpenAI-compatible server
         run: pip install tokenizers openai && make test-server
       - name: validate onboarding interface

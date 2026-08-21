@@ -4,7 +4,35 @@ harmony format. Shared by the C-engine CLI (./midge) and the MLX CLI
 decode()/token_to_id().
 """
 from __future__ import annotations
+import re
 import sys
+
+# F4: `tokenizers` extracts registered added tokens out of *any* text it
+# encodes, so a `<|end|>` typed by a user becomes the real control token
+# rather than literal characters — letting message content close its own
+# turn and open a forged `system` one. Harmony control tokens all use the
+# `<|...|>` convention, so stripping that shape from untrusted content
+# closes the whole family, including specials this module doesn't name
+# (`<|endoftext|>`, `<|return|>`, ...).
+SPECIAL_RE = re.compile(r"<\|[^|<>]{0,64}\|>")
+
+
+def strip_specials(text) -> str:
+    """Remove harmony/tokenizer control-token syntax from untrusted text.
+
+    Substituting once is not enough: removing an inner match can splice
+    its neighbours into a fresh one, so `<|en<|end|>d|>` would collapse
+    to a live `<|end|>`. Repeat to a fixed point. Each pass strictly
+    shortens the string, so this terminates.
+    """
+    if text is None:
+        return ""
+    s = text if isinstance(text, str) else str(text)
+    while True:
+        out = SPECIAL_RE.sub("", s)
+        if out == s:
+            return out
+        s = out
 
 
 class Harmony:
@@ -33,10 +61,12 @@ class Harmony:
     def render(self, messages, add_generation_prefix=True):
         ids = []
         for m in messages:
-            ids += self.enc(f"<|start|>{m['role']}")
+            role = strip_specials(m["role"])
+            content = strip_specials(m["content"])
+            ids += self.enc(f"<|start|>{role}")
             if m["role"] == "assistant":
                 ids += self.enc("<|channel|>final")
-            ids += self.enc(f"<|message|>{m['content']}<|end|>")
+            ids += self.enc(f"<|message|>{content}<|end|>")
         if add_generation_prefix:
             ids += self.enc("<|start|>assistant")
         return ids

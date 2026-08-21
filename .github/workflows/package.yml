@@ -11,6 +11,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   macos:
     runs-on: macos-14

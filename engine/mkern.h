@@ -5,6 +5,8 @@
 #ifndef WKERN_H
 #define WKERN_H
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "mten.h"
 
 /* y[r] = sum_c W[r,c] * x[c]   (+ optional bias), dispatched on dtype.
@@ -117,12 +119,36 @@ static void mv_q8r_avx2(const int8_t *W, const float *S, const float *x,
     }
 }
 
+/* Shared de-interleave scratch for mv_g32_avx2 (see F10 note there).
+   Holds 2*half floats: the even stream followed by the odd stream. */
+static float *wk_deint_buf = NULL;
+static int64_t wk_deint_cap = 0;
+
+static float *wk_deint_scratch(int64_t half) {
+    if (half > wk_deint_cap) {
+        float *p = (float *)realloc(wk_deint_buf, (size_t)half * 2 * sizeof(float));
+        if (!p) {
+            fprintf(stderr, "# out of memory allocating %lld floats of matvec scratch\n",
+                    (long long)half * 2);
+            exit(5);
+        }
+        wk_deint_buf = p;
+        wk_deint_cap = half;
+    }
+    return wk_deint_buf;
+}
+
 __attribute__((target("avx2,fma")))
 static void mv_g32_avx2(const uint8_t *W, const uint16_t *S, const float *x,
                         float *y, int64_t rows, int64_t cols, int is_fp4) {
     int64_t gpr = cols / 32, half = cols / 2;
-    /* x de-interleaved: xe[k] = x[2k], xo[k] = x[2k+1] */
-    float xe[half], xo[half];
+    /* x de-interleaved: xe[k] = x[2k], xo[k] = x[2k+1].
+       F10: this used to be a pair of stack VLAs sized from the model
+       spec, which put an untrusted number on the stack. The scratch is
+       now heap-resident and grown on demand. wk_matvec is only ever
+       called from serial context (the OpenMP regions are *inside* these
+       kernels), so a single shared buffer is safe. */
+    float *xe = wk_deint_scratch(half), *xo = xe + half;
     for (int64_t k = 0; k < half; k++) { xe[k] = x[2 * k]; xo[k] = x[2 * k + 1]; }
     /* FP4: signed doubled magnitudes; scale is folded as 0.5*scale */
     const __m128i FP4X2 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12,

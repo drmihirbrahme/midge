@@ -22,9 +22,24 @@ if ! python3 -m pip --version >/dev/null 2>&1; then
            python3 -m ensurepip --upgrade   (other systems)"
 fi
 say "installing Python dependencies"
-python3 -m pip install -r requirements.txt \
-  || python3 -m pip install --break-system-packages -r requirements.txt \
-  || fail "pip install failed — try: python3 -m pip install --user -r requirements.txt"
+# On a PEP 668 distribution the system Python is marked externally managed.
+# Installing into it anyway (--break-system-packages) can damage packages the
+# OS depends on, so fall back to a project-local venv instead — the user's
+# system Python is never modified without them choosing it.
+if python3 -m pip install -r requirements.txt 2>/dev/null; then
+  say "dependencies installed"
+elif python3 -m pip install --user -r requirements.txt 2>/dev/null; then
+  say "dependencies installed for this user"
+else
+  say "system Python is externally managed — creating a local venv in .venv"
+  python3 -m venv .venv || fail "could not create .venv — install python3-venv:
+           sudo apt install python3-venv    (Debian/Ubuntu)"
+  .venv/bin/python -m pip install -q --upgrade pip
+  .venv/bin/python -m pip install -r requirements.txt \
+    || fail "pip install failed inside .venv (see above)"
+  say "dependencies installed in .venv (your system Python is externally managed)"
+  say "./midge finds .venv on its own — no activation needed"
+fi
 
 say "building the engine"
 make || fail "build failed (see above)"

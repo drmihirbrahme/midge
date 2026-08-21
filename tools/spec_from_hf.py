@@ -90,6 +90,54 @@ def spec_from_hf(cfg: dict) -> dict:
     if mt in KNOWN_BLOCKERS:
         raise Unsupported(arch, KNOWN_BLOCKERS[mt])
 
+    return _checked(_build(cfg, mt, arch))
+
+
+# Mirrors spec_validate() in engine/midge.c. The engine sizes fixed
+# buffers from these values, so a config outside the limits must be
+# refused here — by `midge check` before a download and by `convert`
+# before it writes a container — not discovered as a crash later.
+MAX_TOPK = 16          # keep in step with engine/midge.c
+DIM_MAX = 1 << 20
+
+
+def _checked(spec: dict) -> dict:
+    arch = spec.get("arch", "?")
+    moe = spec.get("moe", {})
+    reasons = []
+    tk, ne = moe.get("top_k"), moe.get("experts")
+    if not isinstance(tk, int) or tk < 1:
+        reasons.append(f"num_experts_per_tok must be a positive integer (got {tk!r})")
+    elif tk > MAX_TOPK:
+        reasons.append(
+            f"num_experts_per_tok is {tk}; this engine routes at most "
+            f"{MAX_TOPK} experts per token (MAX_TOPK in engine/midge.c)")
+    if not isinstance(ne, int) or ne < 1:
+        reasons.append(f"expert count must be a positive integer (got {ne!r})")
+    elif isinstance(tk, int) and tk > ne:
+        reasons.append(f"num_experts_per_tok ({tk}) exceeds the expert count ({ne})")
+
+    nh, nkv = spec.get("n_heads"), spec.get("n_kv_heads")
+    hd = spec.get("head_dim")
+    for label, v in (("n_heads", nh), ("n_kv_heads", nkv), ("head_dim", hd),
+                     ("hidden", spec.get("hidden")), ("vocab", spec.get("vocab")),
+                     ("n_layers", spec.get("n_layers")), ("ffn", moe.get("ffn"))):
+        if not isinstance(v, int) or v < 1:
+            reasons.append(f"{label} must be a positive integer (got {v!r})")
+    if isinstance(hd, int) and hd % 2:
+        reasons.append(f"head_dim must be even for RoPE (got {hd})")
+    if isinstance(nh, int) and isinstance(nkv, int) and nkv > 0 and nh % nkv:
+        reasons.append(f"n_heads ({nh}) must be a multiple of n_kv_heads ({nkv})")
+    for label, v in (("hidden", spec.get("hidden")), ("ffn", moe.get("ffn"))):
+        if isinstance(v, int) and v > DIM_MAX:
+            reasons.append(f"{label} ({v}) exceeds the engine limit of {DIM_MAX}")
+
+    if reasons:
+        raise Unsupported(arch, reasons)
+    return spec
+
+
+def _build(cfg, mt, arch):
     if mt == "gpt_oss" or "GptOss" in arch:
         spec, hd = _base(cfg, "gpt-oss")
         n = spec["n_layers"]

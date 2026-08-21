@@ -17,6 +17,7 @@ as Hugging Face, minus the network). Run via `make test-ui`.
 """
 from __future__ import annotations
 import json
+import re
 import os
 import shutil
 import socket
@@ -37,10 +38,27 @@ def sh(args):
         raise SystemExit("command failed")
 
 
-def req(base, path, body=None):
+# The UI server injects a per-process CSRF token into the page it serves;
+# every mutating POST must echo it back (see tools/ui.py, finding F5).
+_TOKEN_RE = re.compile(rb'name="midge-token" content="([^"]+)"')
+
+
+def page_token(base):
+    html = urllib.request.urlopen(base + "/", timeout=10).read()
+    m = _TOKEN_RE.search(html)
+    assert m, "the served page carries no midge-token meta tag"
+    return m.group(1).decode()
+
+
+def req(base, path, body=None, token=None, origin=None):
+    headers = {"Content-Type": "application/json"}
+    if body is not None:
+        headers["X-Midge-Token"] = token if token is not None else page_token(base)
+    if origin:
+        headers["Origin"] = origin
     r = urllib.request.Request(base + path,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"})
+        headers=headers)
     with urllib.request.urlopen(r, timeout=90) as f:
         return json.loads(f.read())
 
@@ -88,6 +106,28 @@ def main():
         print(f"[validate_ui] interface up in {time.time()-t0:.1f}s, "
               f"catalog + disk estimates                OK")
 
+        # F5: mutating endpoints must reject forged cross-origin requests
+        def expect_403(what, **kw):
+            try:
+                req(base, "/api/stop_server", {}, **kw)
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"{what}: expected 403, got {e.code}"
+                return
+            raise AssertionError(f"{what}: accepted without CSRF protection")
+
+        expect_403("missing token", token="")
+        expect_403("wrong token", token="not-the-token")
+        expect_403("foreign origin", origin="https://evil.example")
+        # a simple request (text/plain, no preflight) must not slip through
+        raw = urllib.request.Request(base + "/api/stop_server", data=b"{}",
+                                     headers={"Content-Type": "text/plain"})
+        try:
+            urllib.request.urlopen(raw, timeout=10)
+            raise AssertionError("text/plain simple request accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, f"expected 403 for text/plain, got {e.code}"
+        print("[validate_ui] CSRF: token, origin and content-type enforced  OK")
+
         # the can-it-run check: compatible tiny model -> yes; MLA -> no
         r = req(base, "/api/check", {"source": hf, "ctx": 128})
         assert r["report"]["compatible"] and r["report"]["verdict"] in ("yes", "tight")
@@ -133,19 +173,41 @@ def main():
                                      "port": free_port()})
         sport = r["port"]
         o = urllib.request.Request(
-            f"http://127.0.0.1:{sport}/v1/chat/completions", method="OPTIONS")
+            f"http://127.0.0.1:{sport}/v1/chat/completions", method="OPTIONS",
+            headers={"Origin": "https://evil.example"})
         with urllib.request.urlopen(o, timeout=5) as f:
             assert f.status == 204
-            assert f.headers["Access-Control-Allow-Origin"] == "*"
+            # F3: no wildcard — a foreign origin gets no grant at all
+            assert "Access-Control-Allow-Origin" not in f.headers, \
+                "serve.py must not send CORS headers without --cors-origin"
         body = json.dumps({"model": "ui-test", "stream": True, "max_tokens": 8,
                            "temperature": 0,
                            "messages": [{"role": "user", "content": "hi"}]})
         rq = urllib.request.Request(
             f"http://127.0.0.1:{sport}/v1/chat/completions",
-            data=body.encode(), headers={"Content-Type": "application/json"})
+            data=body.encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + r["key"]})
         raw = urllib.request.urlopen(rq, timeout=120).read().decode()
         assert "data:" in raw and "[DONE]" in raw
-        print("[validate_ui] serve handoff + CORS + streamed chat        OK")
+        # The chat panel lives on the UI's origin and calls the API server
+        # on a different port, so that hop is cross-origin: the spawned
+        # server must name this page as an allowed origin, or a real
+        # browser blocks the reply. urllib ignores CORS, so assert the
+        # header explicitly rather than trusting a successful request.
+        page_origin = f"http://127.0.0.1:{port}"
+        o2 = urllib.request.Request(
+            f"http://127.0.0.1:{sport}/v1/chat/completions", method="OPTIONS",
+            headers={"Origin": page_origin,
+                     "Access-Control-Request-Method": "POST"})
+        with urllib.request.urlopen(o2, timeout=5) as f:
+            assert f.headers.get("Access-Control-Allow-Origin") == page_origin, \
+                ("the UI-spawned server must allow the UI origin, else the "
+                 "chat panel is blocked by the browser; got "
+                 f"{f.headers.get('Access-Control-Allow-Origin')!r}")
+        assert r.get("key"), "/api/serve must hand the page the server's bearer key"
+        print("[validate_ui] serve handoff: origin allowed, key issued       OK")
+        print("[validate_ui] serve handoff + no-wildcard CORS + chat     OK")
         req(base, "/api/stop_server", {})
 
         # failure path: unreachable source reports a clean resumable error

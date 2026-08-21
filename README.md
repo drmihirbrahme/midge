@@ -99,11 +99,12 @@ compute (a large effect pre-SIMD, neutral on a single fast core —
 see docs/SPEED.md for the honest numbers).
 
 **Hybrid mode**: point `midge serve` at any OpenAI-compatible upstream
-(`--upstream URL --route auto`) and permitted requests run at literal
-cloud speed while everything falls back to the local model the moment
-the upstream is down — per-request `"midge_route": "local"` keeps
+(`--upstream URL --api-key KEY --route auto`) and permitted requests run
+at literal cloud speed while everything falls back to the local model the
+moment the upstream is down — per-request `"midge_route": "local"` keeps
 sensitive calls on-device, and every response is tagged with who served
-it. Details, measurements, and the speed roadmap (batched prefill,
+it. Routing is downgrade-only: a client can always pin itself to `local`,
+but cannot lift a `--route local` policy or spend your upstream key. Details, measurements, and the speed roadmap (batched prefill,
 speculative decoding, LAN expert swarm): [docs/SPEED.md](docs/SPEED.md).
 
 Honest framing: this is a read-the-weights-every-token design. It will
@@ -272,10 +273,23 @@ can use midge as a local backend:
 
 ```python
 from openai import OpenAI
+# api_key must match --api-key if you set one; any value works if you did not
 client = OpenAI(base_url="http://127.0.0.1:8420/v1", api_key="midge")
 r = client.chat.completions.create(model="midge", stream=True,
         messages=[{"role": "user", "content": "hello"}])
 ```
+
+**Access control.** The server binds `127.0.0.1` and sends no CORS
+headers, so only programs on this machine can reach it and no web page
+can read its responses. Two flags widen that when you need it:
+
+* `--api-key KEY` (or `MIDGE_API_KEY`) requires a bearer token on every
+  request. **Required whenever `--upstream` is set** — otherwise anything
+  that can reach the port, including a page open in your browser, could
+  bill your upstream account.
+* `--cors-origin https://app.example` echoes CORS headers for exactly
+  that origin, for browser front-ends. `*` is accepted, but only together
+  with `--api-key`.
 
 Notes for slow hardware: use streaming (clients see progress instead of
 timing out); one request runs at a time (others queue); the model's
@@ -304,8 +318,15 @@ interleaved `gate_up` fusion), converts them with the real converter, and
 compares the C engine's logits at every position — plus 24 greedy tokens —
 against an independent NumPy implementation, across all supported dtypes
 (f32, q8r, q4g32, mxfp4). YaRN RoPE, attention sinks, and the
-sliding-window ring KV cache are all inside the tested path. `make
-test-mlx` runs the same suite against the MLX engine (MLX ships a CPU
+sliding-window ring KV cache are all inside the tested path.
+
+`make test-malformed` is the hardening suite: it feeds the engine
+deliberately corrupt containers — impossible offsets, shapes that
+disagree with the spec, an out-of-range `top_k`, deeply nested header
+JSON — and requires a named diagnostic and a non-zero exit for each,
+never a signal or a hang.
+
+`make test-mlx` runs the same numerical suite against the MLX engine (MLX ships a CPU
 backend, so this runs in CI on Linux too); both engines and both 4-bit
 kernel mappings agree with the reference to ~1e-4.
 
@@ -348,7 +369,8 @@ tools/serve.py        OpenAI-compatible API server (C or MLX backend)
 tools/ui.py           interface backend: setup jobs, progress, serve handoff
 tools/midgepack.py    codecs + container writers/readers (source of truth)
 tools/reference.py    NumPy forward pass (ground truth for tests)
-tools/validate*.py    the five test suites (make test / test-mlx / test-server / test-ui)
+tools/validate*.py    the test suites (make test / test-malformed /
+                      test-mlx / test-server / test-ui)
 specs/                model descriptors + catalog.json (the model registry)
 docs/                 DESIGN.md · ADDING_MODELS.md
 ```

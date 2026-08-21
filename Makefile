@@ -7,6 +7,12 @@ ifeq ($(UNAME_M),x86_64)
 else
   ARCH ?=
 endif
+# install.sh puts the Python dependencies in ./.venv when the system
+# interpreter is externally managed (PEP 668), so prefer it — otherwise
+# `make test` fails with ModuleNotFoundError right after a successful
+# install. Override with `make PY=python3.12 test`.
+PY ?= $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)
+
 CFLAGS  ?= -O3 -std=c11 -Wall -Wextra -Wno-unused-function
 LDFLAGS ?= -lm
 # OpenMP if the compiler supports it (Apple clang doesn't by default:
@@ -31,18 +37,21 @@ midged: engine/midge.c engine/mjson.h engine/mten.h engine/mkern.h
 	$(CC) $(CFLAGS) engine/midge.c -o midged $(LDFLAGS)
 
 test: midged
-	python3 tools/validate.py
+	$(PY) tools/validate.py
 
 clean:
 	rm -f midged
 
-.PHONY: all test test-mlx test-server test-ui clean
+.PHONY: all test test-mlx test-server test-ui test-malformed clean
 
 test-mlx: midged
-	python3 tools/validate_mlx.py
+	$(PY) tools/validate_mlx.py
 
 test-server: midged
-	python3 tools/validate_server.py
+	$(PY) tools/validate_server.py
 
 test-ui:
-	python3 tools/validate_ui.py
+	$(PY) tools/validate_ui.py
+
+test-malformed: midged
+	$(PY) tools/validate_malformed.py
