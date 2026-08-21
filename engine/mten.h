@@ -57,6 +57,7 @@ static inline float wt_f16(uint16_t h) {
 }
 
 static inline int wt_dt(const char *s) {
+    if (!s) return -1;
     if (!strcmp(s, "f32")) return DT_F32;
     if (!strcmp(s, "q8r")) return DT_Q8R;
     if (!strcmp(s, "q4g32")) return DT_Q4G32;
@@ -76,24 +77,54 @@ typedef struct {
     uint8_t *map;
     size_t size;
     uint8_t *base;           /* 64-aligned data start */
+    size_t dsize;            /* bytes available from base to end of file */
     WJ *hdr;
 } WFile;
 
 static inline size_t wt_align64(size_t x) { return (x + 63u) & ~(size_t)63u; }
+
+/* Everything past the first 8 bytes of a .midge file is attacker-shaped
+   if the model came from someone else, so header_len is bounded against
+   the real file size before the parser ever sees it, and every failure
+   path releases the fd and the mapping. */
+static int wf_fail(WFile *f) {
+    if (f->hdr) { wj_free(f->hdr); f->hdr = NULL; }
+    if (f->map && f->map != MAP_FAILED) { munmap(f->map, f->size); f->map = NULL; }
+    if (f->fd >= 0) { close(f->fd); f->fd = -1; }
+    return -1;
+}
 
 static int wf_open(WFile *f, const char *path) {
     memset(f, 0, sizeof(*f));
     f->fd = open(path, O_RDONLY);
     if (f->fd < 0) return -1;
     struct stat st;
-    if (fstat(f->fd, &st) != 0) return -1;
+    if (fstat(f->fd, &st) != 0) return wf_fail(f);
+    if (st.st_size < 8) {
+        fprintf(stderr, "# %s is too small to be a .midge container\n", path);
+        return wf_fail(f);
+    }
     f->size = (size_t)st.st_size;
     f->map = (uint8_t *)mmap(NULL, f->size, PROT_READ, MAP_SHARED, f->fd, 0);
-    if (f->map == MAP_FAILED) return -1;
+    if (f->map == MAP_FAILED) return wf_fail(f);
     uint64_t hl; memcpy(&hl, f->map, 8);
+    if (hl > f->size - 8) {
+        fprintf(stderr, "# %s declares a %llu-byte header but the file is %zu bytes\n",
+                path, (unsigned long long)hl, f->size);
+        return wf_fail(f);
+    }
+    size_t data_off = wt_align64(8 + (size_t)hl);
+    if (data_off > f->size) {
+        fprintf(stderr, "# %s header does not leave room for aligned data\n", path);
+        return wf_fail(f);
+    }
     f->hdr = wj_parse((const char *)f->map + 8, (size_t)hl);
-    if (!f->hdr) return -1;
-    f->base = f->map + wt_align64(8 + (size_t)hl);
+    if (!f->hdr) {
+        fprintf(stderr, "# %s has an unparseable header\n", path);
+        return wf_fail(f);
+    }
+    f->base = f->map + data_off;
+    f->dsize = f->size - data_off;        /* bytes addressable from base */
     return 0;
 }
 
@@ -114,12 +145,56 @@ static int wt_dense(WFile *f, const char *name, WT *t) {
     WJ *e = wj_get(tens, name);
     if (!e) return -1;
     t->dt = wt_dt(wj_strd(e, "dt", "f32"));
+    if (t->dt < 0) {
+        fprintf(stderr, "# tensor %s has an unknown dtype\n", name);
+        return -1;
+    }
+    /* "shape" may be missing, empty, or hold non-numbers — wj_at returns
+       NULL for all of those, and the old code dereferenced it blind. */
     WJ *sh = wj_get(e, "shape");
-    t->rows = (int64_t)wj_at(sh, 0)->num;
-    t->cols = sh->n > 1 ? (int64_t)wj_at(sh, 1)->num : 0;
-    t->data = f->base + (size_t)wj_numd(e, "off", 0);
-    double soff = wj_numd(e, "soff", -1);
-    t->scales = soff >= 0 ? f->base + (size_t)soff : NULL;
+    WJ *r0 = wj_at(sh, 0);
+    if (!r0 || r0->type != 'n') {
+        fprintf(stderr, "# tensor %s has no usable \"shape\"\n", name);
+        return -1;
+    }
+    WJ *r1 = wj_at(sh, 1);
+    t->rows = (int64_t)r0->num;
+    t->cols = (r1 && r1->type == 'n') ? (int64_t)r1->num : 0;
+    if (t->rows < 1 || t->cols < 0 ||
+        t->rows > ((int64_t)1 << 32) || t->cols > ((int64_t)1 << 32)) {
+        fprintf(stderr, "# tensor %s has an out-of-range shape [%lld,%lld]\n",
+                name, (long long)t->rows, (long long)t->cols);
+        return -1;
+    }
+
+    /* Offsets are relative to base and must address bytes that exist. */
+    size_t db, sb;
+    if (t->cols) {
+        wt_sizes(t->dt, t->rows, t->cols, &db, &sb);
+    } else {
+        db = (size_t)t->rows * 4; sb = 0;        /* vectors are always f32 */
+    }
+    double doff = wj_numd(e, "off", -1), soff = wj_numd(e, "soff", -1);
+    if (doff < 0 || doff > (double)f->dsize || (size_t)doff + db > f->dsize) {
+        fprintf(stderr, "# tensor %s data [%.0f,+%zu) lies outside the %zu data bytes\n",
+                name, doff, db, f->dsize);
+        return -1;
+    }
+    t->data = f->base + (size_t)doff;
+    if (soff >= 0) {
+        if (soff > (double)f->dsize || (size_t)soff + sb > f->dsize) {
+            fprintf(stderr, "# tensor %s scales [%.0f,+%zu) lie outside the %zu data bytes\n",
+                    name, soff, sb, f->dsize);
+            return -1;
+        }
+        t->scales = f->base + (size_t)soff;
+    } else {
+        t->scales = NULL;
+    }
+    if (t->cols && t->dt != DT_F32 && !t->scales) {
+        fprintf(stderr, "# tensor %s is quantized but declares no scales\n", name);
+        return -1;
+    }
     return 0;
 }
 

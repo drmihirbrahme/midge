@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <math.h>
 #include <time.h>
 #ifdef _OPENMP
@@ -62,6 +63,8 @@ typedef struct {
     int *layer_sliding;          /* per layer: 1 = sliding attention */
 } Spec;
 
+typedef struct PI_s { float p; int i; } PI;
+
 typedef struct {
     Spec s;
     WFile dense, experts;
@@ -82,9 +85,25 @@ typedef struct {
     float *x, *xb, *q, *k, *v, *ao, *att, *hb, *hb2, *moe, *rl, *logits, *probs;
     float *rope_cos, *rope_sin;  /* [ctx][head_dim/2] */
     uint32_t *usage;             /* [n_layers][n_experts] */
+    PI *pi;                      /* [vocab] sampling scratch, allocated once */
     uint64_t expert_loads;
     char dir[1024];
 } Model;
+
+/* F11: every allocation is checked. A machine deliberately running a
+   model larger than RAM is exactly where malloc failure is plausible,
+   and an unchecked NULL turns that into a segfault instead of a
+   diagnostic. */
+static void *xalloc(size_t n, int zero, const char *what) {
+    void *p = zero ? calloc(1, n) : malloc(n);
+    if (!p && n) {
+        fprintf(stderr, "# out of memory allocating %zu bytes for %s\n", n, what);
+        exit(5);
+    }
+    return p;
+}
+#define XM(n, what) xalloc((size_t)(n), 0, what)
+#define XC(n, what) xalloc((size_t)(n), 1, what)
 
 static double now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -92,6 +111,8 @@ static double now_s(void) {
 }
 
 /* ------------------------------------------------------------------ spec */
+static void spec_validate(Spec *s);
+
 static void spec_load(Spec *s, WJ *j) {
     memset(s, 0, sizeof(*s));
     s->hidden = (int64_t)wj_numd(j, "hidden", 0);
@@ -132,18 +153,65 @@ static void spec_load(Spec *s, WJ *j) {
         s->yarn_orig_ctx = (int)wj_numd(y, "orig_ctx", 4096);
         s->yarn_truncate = (int)wj_numd(y, "truncate", 0);
     }
-    if (!s->hidden || !s->vocab || !s->n_layers || !s->ffn || !s->n_experts || !s->top_k) {
-        fprintf(stderr, "# invalid spec\n"); exit(3);
-    }
+    spec_validate(s);
+}
+
+/* Reject specs the engine cannot execute safely.
+ *
+ * Spec values are NOT trusted input: they are derived from the source
+ * checkpoint's config.json (tools/spec_from_hf.py copies e.g.
+ * num_experts_per_tok straight through), so a model published by anyone
+ * else decides them. Every field that sizes a buffer or divides is
+ * bounded here, before it can reach a kernel. */
+static void spec_bad(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "# invalid spec: "); vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n"); va_end(ap);
+    exit(3);
+}
+
+static void spec_validate(Spec *s) {
+    if (s->hidden < 1)    spec_bad("hidden must be >= 1 (got %lld)", (long long)s->hidden);
+    if (s->vocab < 1)     spec_bad("vocab must be >= 1 (got %lld)", (long long)s->vocab);
+    if (s->ffn < 1)       spec_bad("moe.ffn must be >= 1 (got %lld)", (long long)s->ffn);
+    if (s->n_layers < 1)  spec_bad("n_layers must be >= 1 (got %d)", s->n_layers);
+    if (s->n_experts < 1) spec_bad("moe.experts must be >= 1 (got %d)", s->n_experts);
+
+    /* routing: sel[]/val[]/w[] are MAX_TOPK-sized, and a top_k above
+       n_experts would leave unfilled slots holding expert id -1 */
+    if (s->top_k < 1 || s->top_k > MAX_TOPK)
+        spec_bad("moe.top_k must be 1..%d (got %d) — this engine's MAX_TOPK is %d",
+                 MAX_TOPK, s->top_k, MAX_TOPK);
+    if (s->top_k > s->n_experts)
+        spec_bad("moe.top_k (%d) exceeds moe.experts (%d)", s->top_k, s->n_experts);
+
+    /* attention: nh/nkv is a divide, and RoPE splits head_dim in half */
+    if (s->n_heads < 1)    spec_bad("n_heads must be >= 1 (got %d)", s->n_heads);
+    if (s->n_kv_heads < 1) spec_bad("n_kv_heads must be >= 1 (got %d)", s->n_kv_heads);
+    if (s->head_dim < 2)   spec_bad("head_dim must be >= 2 (got %d)", s->head_dim);
+    if (s->head_dim % 2)   spec_bad("head_dim must be even for RoPE (got %d)", s->head_dim);
+    if (s->n_heads % s->n_kv_heads)
+        spec_bad("n_heads (%d) must be a multiple of n_kv_heads (%d) for GQA",
+                 s->n_heads, s->n_kv_heads);
+    if (s->sliding_window < 0)
+        spec_bad("attn.sliding_window must be >= 0 (got %d)", s->sliding_window);
+
+    /* keep the derived buffer sizes inside a sane envelope so that
+       hidden*ffn style products cannot overflow later arithmetic */
+    const int64_t DIM_MAX = 1 << 20;
+    if (s->hidden > DIM_MAX) spec_bad("hidden %lld exceeds the %lld limit", (long long)s->hidden, (long long)DIM_MAX);
+    if (s->ffn > DIM_MAX)    spec_bad("moe.ffn %lld exceeds the %lld limit", (long long)s->ffn, (long long)DIM_MAX);
+    if ((int64_t)s->n_heads * s->head_dim > DIM_MAX)
+        spec_bad("n_heads * head_dim exceeds the %lld limit", (long long)DIM_MAX);
 }
 
 /* YaRN rope tables — must match tools/reference.py rope() exactly */
 static void rope_init(Model *m) {
     Spec *s = &m->s;
     int hd = s->head_dim, half = hd / 2;
-    m->rope_cos = (float *)malloc((size_t)m->ctx * half * 4);
-    m->rope_sin = (float *)malloc((size_t)m->ctx * half * 4);
-    double *inv = (double *)malloc(half * sizeof(double));
+    m->rope_cos = (float *)XM((size_t)m->ctx * half * 4, "rope_cos");
+    m->rope_sin = (float *)XM((size_t)m->ctx * half * 4, "rope_sin");
+    double *inv = (double *)XM(half * sizeof(double), "rope inv_freq");
     double mscale = 1.0;
     for (int i = 0; i < half; i++)
         inv[i] = 1.0 / pow((double)s->rope_theta, (double)(2 * i) / hd);
@@ -201,6 +269,19 @@ static void need_mat(WFile *f, const char *name, WT *t) {
     if (wt_dense(f, name, t) != 0) { fprintf(stderr, "# missing tensor %s\n", name); exit(3); }
 }
 
+/* F2: the container declares tensor shapes; the spec sizes the buffers
+   they are read into. If the two disagree the copy overruns, so this is
+   checked for every tensor before any of them is touched. */
+static void need_shape(const char *name, int64_t rows, int64_t want_rows,
+                       int64_t cols, int64_t want_cols) {
+    if (rows != want_rows || cols != want_cols) {
+        fprintf(stderr, "# tensor %s has shape [%lld,%lld] but the spec requires "
+                        "[%lld,%lld]\n", name, (long long)rows, (long long)cols,
+                        (long long)want_rows, (long long)want_cols);
+        exit(3);
+    }
+}
+
 static void model_load(Model *m, const char *dir, int ctx) {
     snprintf(m->dir, sizeof(m->dir), "%s", dir);
     char p[1200];
@@ -229,30 +310,39 @@ static void model_load(Model *m, const char *dir, int ctx) {
     need_mat(&m->dense, "embed", &m->embed);
     need_mat(&m->dense, "lm_head", &m->lm_head);
     m->final_norm = need_vec(&m->dense, "final_norm");
+    /* F2: a tensor whose declared shape disagrees with the spec would be
+       copied into a spec-sized buffer — check before anything reads it. */
+    need_shape("embed",   m->embed.rows,   s->vocab,  m->embed.cols,   s->hidden);
+    need_shape("lm_head", m->lm_head.rows, s->vocab,  m->lm_head.cols, s->hidden);
 
     int L = s->n_layers;
-    m->wq = calloc(L, sizeof(WT)); m->wk = calloc(L, sizeof(WT));
-    m->wv = calloc(L, sizeof(WT)); m->wo = calloc(L, sizeof(WT));
-    m->router_w = calloc(L, sizeof(WT));
-    m->bq = calloc(L, sizeof(void *)); m->bk = calloc(L, sizeof(void *));
-    m->bv = calloc(L, sizeof(void *)); m->bo = calloc(L, sizeof(void *));
-    m->router_b = calloc(L, sizeof(void *));
-    m->qn = calloc(L, sizeof(void *));
-    m->kn = calloc(L, sizeof(void *));
-    m->bx = malloc((size_t)BATCH_MAX * s->hidden * 4);
-    m->bxb = malloc((size_t)BATCH_MAX * s->hidden * 4);
-    m->bw = malloc((size_t)BATCH_MAX * MAX_TOPK * 4);
-    m->bsel = malloc((size_t)BATCH_MAX * MAX_TOPK * sizeof(int));
-    m->attn_norm = calloc(L, sizeof(void *)); m->mlp_norm = calloc(L, sizeof(void *));
-    m->sink = calloc(L, sizeof(void *));
+    m->wq = XC(L * sizeof(WT), "wq"); m->wk = XC(L * sizeof(WT), "wk");
+    m->wv = XC(L * sizeof(WT), "wv"); m->wo = XC(L * sizeof(WT), "wo");
+    m->router_w = XC(L * sizeof(WT), "router_w");
+    m->bq = XC(L * sizeof(void *), "bq"); m->bk = XC(L * sizeof(void *), "bk");
+    m->bv = XC(L * sizeof(void *), "bv"); m->bo = XC(L * sizeof(void *), "bo");
+    m->router_b = XC(L * sizeof(void *), "router_b");
+    m->qn = XC(L * sizeof(void *), "q_norm");
+    m->kn = XC(L * sizeof(void *), "k_norm");
+    m->bx = XM((size_t)BATCH_MAX * s->hidden * 4, "prefill x");
+    m->bxb = XM((size_t)BATCH_MAX * s->hidden * 4, "prefill xb");
+    m->bw = XM((size_t)BATCH_MAX * MAX_TOPK * 4, "prefill weights");
+    m->bsel = XM((size_t)BATCH_MAX * MAX_TOPK * sizeof(int), "prefill sel");
+    m->attn_norm = XC(L * sizeof(void *), "attn_norm"); m->mlp_norm = XC(L * sizeof(void *), "mlp_norm");
+    m->sink = XC(L * sizeof(void *), "sinks");
     for (int i = 0; i < L; i++) {
         char n[64];
         #define GETM(field, fmt) snprintf(n, sizeof(n), fmt, i); need_mat(&m->dense, n, &m->field[i]);
         #define GETV(field, fmt) snprintf(n, sizeof(n), fmt, i); m->field[i] = need_vec(&m->dense, n);
         GETM(wq, "L%d.attn.q"); GETM(wk, "L%d.attn.k"); GETM(wv, "L%d.attn.v"); GETM(wo, "L%d.attn.o");
+        need_shape(n, m->wq[i].rows, (int64_t)s->n_heads * s->head_dim, m->wq[i].cols, s->hidden);
+        need_shape(n, m->wk[i].rows, (int64_t)s->n_kv_heads * s->head_dim, m->wk[i].cols, s->hidden);
+        need_shape(n, m->wv[i].rows, (int64_t)s->n_kv_heads * s->head_dim, m->wv[i].cols, s->hidden);
+        need_shape(n, m->wo[i].rows, s->hidden, m->wo[i].cols, (int64_t)s->n_heads * s->head_dim);
         GETV(bq, "L%d.attn.q_b"); GETV(bk, "L%d.attn.k_b"); GETV(bv, "L%d.attn.v_b"); GETV(bo, "L%d.attn.o_b");
         GETV(attn_norm, "L%d.attn.norm"); GETV(mlp_norm, "L%d.mlp.norm");
         GETM(router_w, "L%d.router.w"); GETV(router_b, "L%d.router.b");
+        need_shape(n, m->router_w[i].rows, s->n_experts, m->router_w[i].cols, s->hidden);
         if (s->sinks) { GETV(sink, "L%d.attn.sinks"); }
         if (s->qk_norm) { GETV(qn, "L%d.attn.q_norm"); GETV(kn, "L%d.attn.k_norm"); }
         #undef GETM
@@ -264,23 +354,24 @@ static void model_load(Model *m, const char *dir, int ctx) {
     rope_init(m);
     int kv_dim = s->n_kv_heads * s->head_dim;
     int q_dim = s->n_heads * s->head_dim;
-    m->kc = calloc(L, sizeof(void *)); m->vc = calloc(L, sizeof(void *));
+    m->kc = XC(L * sizeof(void *), "kv cache index"); m->vc = XC(L * sizeof(void *), "kv cache index");
     for (int i = 0; i < L; i++) {
         int cap = s->layer_sliding[i] && s->sliding_window > 0 && s->sliding_window < ctx
                   ? s->sliding_window : ctx;
-        m->kc[i] = malloc((size_t)cap * kv_dim * 2);
-        m->vc[i] = malloc((size_t)cap * kv_dim * 2);
+        m->kc[i] = XM((size_t)cap * kv_dim * 2, "k cache");
+        m->vc[i] = XM((size_t)cap * kv_dim * 2, "v cache");
     }
-    m->x = malloc(s->hidden * 4); m->xb = malloc(s->hidden * 4);
-    m->q = malloc(q_dim * 4); m->k = malloc(kv_dim * 4); m->v = malloc(kv_dim * 4);
-    m->ao = malloc(q_dim * 4);
-    m->att = malloc((size_t)s->n_heads * ctx * 4);
-    m->hb = malloc(s->ffn * 4); m->hb2 = malloc(s->ffn * 4);
-    m->moe = malloc(s->hidden * 4);
-    m->rl = malloc(s->n_experts * 4);
-    m->logits = malloc(s->vocab * 4);
-    m->probs = malloc(s->vocab * 4);
-    m->usage = calloc((size_t)L * s->n_experts, 4);
+    m->x = XM(s->hidden * 4, "x"); m->xb = XM(s->hidden * 4, "xb");
+    m->q = XM(q_dim * 4, "q"); m->k = XM(kv_dim * 4, "k"); m->v = XM(kv_dim * 4, "v");
+    m->ao = XM(q_dim * 4, "attn out");
+    m->att = XM((size_t)s->n_heads * ctx * 4, "attn scores");
+    m->hb = XM(s->ffn * 4, "ffn buf"); m->hb2 = XM(s->ffn * 4, "ffn buf2");
+    m->moe = XM(s->hidden * 4, "moe acc");
+    m->rl = XM(s->n_experts * 4, "router logits");
+    m->logits = XM(s->vocab * 4, "logits");
+    m->probs = XM(s->vocab * 4, "probs");
+    m->pi = XM((size_t)s->vocab * sizeof(PI), "sampling heap");
+    m->usage = XC((size_t)L * s->n_experts * 4, "usage histogram");
     m->pos = 0;
 
     /* accumulate prior usage histogram if present */
@@ -313,12 +404,12 @@ static void preload_hot(Model *m, double gb) {
     if (gb <= 0) return;
     Spec *s = &m->s;
     int n = s->n_layers * s->n_experts;
-    int *idx = malloc(n * sizeof(int));
+    int *idx = XM((size_t)n * sizeof(int), "preload index");
     for (int i = 0; i < n; i++) idx[i] = i;
     /* simple selection by count, descending (insertion into budget) */
     uint32_t *u = m->usage;
     /* sort idx by u desc (qsort with global not reentrant; use comparator via wrapper array) */
-    CI *ci = malloc(n * sizeof(CI));
+    CI *ci = XM((size_t)n * sizeof(CI), "preload counts");
     for (int i = 0; i < n; i++) { ci[i].c = u[i]; ci[i].i = i; }
     qsort(ci, n, sizeof(CI), ci_cmp);
     size_t budget = (size_t)(gb * 1e9), used = 0, stride = m->exl.expert_stride;
@@ -407,9 +498,9 @@ static void route_topk(Model *m, int layer, const float *x, float *xb,
     wk_rmsnorm(x, m->mlp_norm[layer], xb, s->hidden, s->norm_eps);
     wk_matvec(&m->router_w[layer], xb, m->rl);
     wk_addbias(m->rl, m->router_b[layer], s->n_experts);
-    int k = s->top_k;
+    int k = s->top_k;                /* spec_validate(): 1 <= k <= min(MAX_TOPK, n_experts) */
     float val[MAX_TOPK];
-    for (int j = 0; j < k; j++) { val[j] = -1e30f; sel[j] = 0; }
+    for (int j = 0; j < k; j++) { val[j] = -1e30f; sel[j] = -1; }
     for (int e = 0; e < s->n_experts; e++) {
         float v = m->rl[e];
         for (int j = 0; j < k; j++) {
@@ -420,6 +511,8 @@ static void route_topk(Model *m, int layer, const float *x, float *xb,
             }
         }
     }
+    for (int j = 0; j < k; j++)      /* defence in depth: never emit expert -1 */
+        if (sel[j] < 0) { sel[j] = 0; val[j] = -1e30f; }
     float mx = val[0], den = 0.f;
     if (s->router_norm) {
         for (int i = 0; i < k; i++) { w[i] = expf(val[i] - mx); den += w[i]; }
@@ -437,6 +530,7 @@ static void route_topk(Model *m, int layer, const float *x, float *xb,
 static void expert_apply(Model *m, int layer, int e, const float *xb,
                          float weight, float *x_out) {
     Spec *s = &m->s;
+    if (e < 0 || e >= s->n_experts) return;
     m->usage[(size_t)layer * s->n_experts + e]++;
     m->expert_loads++;
     WT gate, up, down; const float *bg, *bu, *bd;
@@ -492,6 +586,7 @@ static void moe(Model *m, int layer) {
     if (no_prefetch < 0) no_prefetch = getenv("MIDGE_NO_PREFETCH") != NULL;
     if (!no_prefetch) {
         for (int i = 0; i < k; i++) {
+            if (sel[i] < 0 || sel[i] >= s->n_experts) continue;
             uint8_t *base = m->experts.base
                 + (size_t)layer * m->exl.layer_stride
                 + (size_t)sel[i] * m->exl.expert_stride;
@@ -514,6 +609,7 @@ static void moe(Model *m, int layer) {
     memset(m->moe, 0, (size_t)s->hidden * 4);
     for (int i = 0; i < k; i++) {
         int e = sel[i];
+        if (e < 0 || e >= s->n_experts) continue;   /* never index expert -1 */
         m->usage[(size_t)layer * s->n_experts + e]++;
         m->expert_loads++;
         WT gate, up, down; const float *bg, *bu, *bd;
@@ -632,7 +728,7 @@ static void model_free(Model *m) {
     free(m->bx); free(m->bxb); free(m->bw); free(m->bsel);
     free(m->x); free(m->xb); free(m->q); free(m->k); free(m->v);
     free(m->ao); free(m->att); free(m->hb); free(m->hb2); free(m->moe);
-    free(m->rl); free(m->logits); free(m->probs); free(m->usage);
+    free(m->rl); free(m->logits); free(m->probs); free(m->pi); free(m->usage);
     free(m->rope_cos); free(m->rope_sin);
     free(s->layer_sliding);
     wf_close(&m->dense); wf_close(&m->experts);
@@ -646,10 +742,20 @@ static uint32_t rng_u32(void) {
 }
 static float rng_f(void) { return (rng_u32() >> 8) / 16777216.0f; }
 
-typedef struct { float p; int i; } PI;
-static int pi_cmp(const void *a, const void *b) {
-    float pa = ((const PI *)a)->p, pb = ((const PI *)b)->p;
-    return pa < pb ? 1 : pa > pb ? -1 : 0;
+/* F12: top-p no longer full-sorts the vocabulary on every token.
+   Build a max-heap in O(V), then pop only as far as the nucleus
+   reaches. Selection set and descending order are identical to the
+   previous qsort; the cost drops from O(V log V) with a comparator
+   call per compare to O(V + k log V). */
+static void pi_sift(PI *h, int64_t n, int64_t i) {
+    for (;;) {
+        int64_t l = 2 * i + 1, r = l + 1, b = i;
+        if (l < n && h[l].p > h[b].p) b = l;
+        if (r < n && h[r].p > h[b].p) b = r;
+        if (b == i) break;
+        PI t = h[i]; h[i] = h[b]; h[b] = t;
+        i = b;
+    }
 }
 
 static int sample(Model *m, float temp, float topp) {
@@ -664,16 +770,26 @@ static int sample(Model *m, float temp, float topp) {
     double den = 0;
     for (int64_t i = 0; i < V; i++) { m->probs[i] = expf((m->logits[i] - mx) / temp); den += m->probs[i]; }
     for (int64_t i = 0; i < V; i++) m->probs[i] /= (float)den;
-    PI *pi = malloc(V * sizeof(PI));
-    for (int64_t i = 0; i < V; i++) { pi[i].p = m->probs[i]; pi[i].i = (int)i; }
-    qsort(pi, V, sizeof(PI), pi_cmp);
-    double cum = 0; int64_t n = 0;
-    for (; n < V; n++) { cum += pi[n].p; if (cum >= topp) { n++; break; } }
+    PI *h = m->pi;
+    for (int64_t i = 0; i < V; i++) { h[i].p = m->probs[i]; h[i].i = (int)i; }
+    for (int64_t i = V / 2 - 1; i >= 0; i--) pi_sift(h, V, i);
+    /* heapsort-style pops: the j-th most probable ends up at h[V-1-j] */
+    int64_t n = V, taken = 0;
+    double cum = 0;
+    while (n > 0) {
+        PI t = h[0]; h[0] = h[n - 1]; h[n - 1] = t;
+        n--; taken++;
+        cum += h[n].p;
+        pi_sift(h, n, 0);
+        if (cum >= topp) break;
+    }
     float r = rng_f() * (float)cum;
     double acc = 0;
-    int pick = pi[n - 1].i;
-    for (int64_t i = 0; i < n; i++) { acc += pi[i].p; if (r <= acc) { pick = pi[i].i; break; } }
-    free(pi);
+    int pick = h[V - taken].i;                 /* least probable of the nucleus */
+    for (int64_t j = 0; j < taken; j++) {
+        acc += h[V - 1 - j].p;
+        if (r <= acc) { pick = h[V - 1 - j].i; break; }
+    }
     return pick;
 }
 
@@ -743,6 +859,10 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "# unknown arg %s\n", argv[i]); return 2; }
     }
     if (!dir) { fprintf(stderr, "usage: midged <model_dir> [--ctx N] [--temp F] [--topp F] [--seed N] [--ngen N] [--stop id,id] [--preload-gb F]\n"); return 2; }
+    if (ctx < 1 || ctx > (1 << 22)) { fprintf(stderr, "# --ctx must be 1..%d (got %d)\n", 1 << 22, ctx); return 2; }
+    if (ngen_default < 1) { fprintf(stderr, "# --ngen must be >= 1 (got %d)\n", ngen_default); return 2; }
+    if (!(topp > 0.f) || topp > 1.f) { fprintf(stderr, "# --topp must be in (0,1] (got %g)\n", (double)topp); return 2; }
+    if (preload_gb < 0) { fprintf(stderr, "# --preload-gb must be >= 0\n"); return 2; }
     rng_state = seed ? seed : 1;
 
     Model m; memset(&m, 0, sizeof(m));
@@ -765,6 +885,8 @@ int main(int argc, char **argv) {
             /* "set: <temp> <topp> [seed]" — retune sampling, keep context */
             char *p = line + 4;
             double t = strtod(p, &p), tp = strtod(p, &p);
+            if (t < 0) t = 0;
+            if (!(tp > 0) || tp > 1) tp = 1.0;        /* keep sampling well-defined */
             temp = (float)t; topp = (float)tp;
             while (*p == ' ') p++;
             if (*p) rng_state = strtoull(p, NULL, 10) | 1ull;
@@ -776,13 +898,29 @@ int main(int argc, char **argv) {
             int tfall = !strncmp(line, "tfall:", 6);
             char *p = strchr(line, ':') + 1;
             double ts = now_s();
-            int count = 0, cap0 = 64;
-            int *toks = malloc(cap0 * sizeof(int));
+            int count = 0, cap0 = 64, bad = 0;
+            int *toks = XM((size_t)cap0 * sizeof(int), "token buffer");
             while (*p) {
                 while (*p == ' ') p++;
                 if (!*p) break;
-                if (count == cap0) toks = realloc(toks, (cap0 *= 2) * sizeof(int));
-                toks[count++] = (int)strtol(p, &p, 10);
+                if (count == cap0) {
+                    int *grown = realloc(toks, (size_t)(cap0 * 2) * sizeof(int));
+                    if (!grown) { free(toks); fprintf(stderr, "# out of memory reading ids\n"); exit(5); }
+                    toks = grown; cap0 *= 2;
+                }
+                /* F7: strtol leaves the cursor put when there is no
+                   conversion — without this the loop never terminates. */
+                char *q = p;
+                long v = strtol(p, &q, 10);
+                if (q == p) { bad = 1; break; }
+                p = q;
+                toks[count++] = (int)v;
+            }
+            if (bad) {
+                free(toks);
+                fprintf(stderr, "# malformed token id in input line\n");
+                printf("ERR bad token id\n"); fflush(stdout);
+                continue;
             }
             prompt_toks += count;
             static int no_batch = -1;
