@@ -33,6 +33,8 @@ import sys
 import threading
 import time
 import re
+import hmac
+import secrets
 import webbrowser
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -165,6 +167,7 @@ class Job:
 # --------------------------------------------------------------- state
 class State:
     def __init__(self, args):
+        self.token = secrets.token_urlsafe(32)   # F5: per-process CSRF token
         self.args = args
         self.job: Job | None = None
         self.server: subprocess.Popen | None = None
@@ -183,6 +186,24 @@ class State:
             "server": ({"model": self.server_model, "port": self.server_port}
                        if self.server and self.server.poll() is None else None),
         }
+
+    # F5: `source` reaches convert.py as a checkpoint reference. Restrict
+    # it to a Hugging Face repo id or a real local path, so a forged
+    # request cannot aim the converter at an arbitrary string.
+    HF_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}"
+                            r"/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+
+    @classmethod
+    def _safe_source(cls, source):
+        if not isinstance(source, str) or not source or len(source) > 256:
+            raise ValueError("source must be a Hugging Face repo id or a local path")
+        if cls.HF_REPO_RE.fullmatch(source):
+            return source
+        if os.path.isdir(source):
+            return os.path.abspath(source)
+        raise ValueError(
+            "source %r is neither a Hugging Face repo id (owner/name) nor an "
+            "existing local directory" % source)
 
     @staticmethod
     def _safe_name(name):
@@ -203,6 +224,8 @@ class State:
                 if name not in cat:
                     raise ValueError(f"unknown model {name!r}")
                 source = cat[name]["hf_repo"]
+            else:
+                source = self._safe_source(source)
             if not name:
                 name = source.rstrip("/").split("/")[-1].lower()
             name = self._safe_name(name)
@@ -216,6 +239,8 @@ class State:
             if not os.path.exists(os.path.join(d, "dense.midge")):
                 raise ValueError(f"model {name!r} is not converted yet")
             port = int(body.get("port") or 8420)
+            if not (1 <= port <= 65535):
+                raise ValueError("port must be 1..65535")
             self.server = subprocess.Popen(
                 [sys.executable, os.path.join(ROOT, "tools/serve.py"), d,
                  "--port", str(port), "--ctx",
@@ -249,6 +274,32 @@ class State:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     S: State = None
+    MAX_BODY = 1 << 20
+
+    # F5: this server has no auth and mutating endpoints (download a
+    # model, start a server). Without these checks a page the user merely
+    # visited could POST here as a CORS "simple request" — text/plain, no
+    # preflight — and trigger those side effects. Two independent gates:
+    #   * Origin, when present, must be this server itself.
+    #   * Content-Type must be application/json, which forces a preflight
+    #     for any cross-origin caller; we answer no preflight, so it fails.
+    # A per-process token, handed to the page it is served from, backs
+    # both up for anything that can forge headers but not read the page.
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True                       # curl / same-origin form-less GET
+        host = self.headers.get("Host", "")
+        return origin in (f"http://{host}", f"https://{host}")
+
+    def _csrf_ok(self) -> bool:
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if ctype != "application/json":
+            return False
+        if not self._origin_ok():
+            return False
+        tok = self.headers.get("X-Midge-Token")
+        return bool(tok) and hmac.compare_digest(tok, self.S.token)
 
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
@@ -265,12 +316,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/", "/index.html"):
             with open(os.path.join(ROOT, "webui", "index.html"), "rb") as f:
                 body = f.read()
+            # hand the page the token every /api/* POST must echo back
+            body = body.replace(
+                b"</head>",
+                b'<meta name="midge-token" content="'
+                + self.S.token.encode() + b'"></head>', 1)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
+        if not self._origin_ok():
+            return self._json(403, {"error": "cross-origin request rejected"})
         if self.path == "/api/state":
             return self._json(200, self.S.snapshot())
         if self.path == "/api/job":
@@ -279,7 +337,16 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "no route"})
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0))
+        if not self._csrf_ok():
+            return self._json(403, {"error":
+                "rejected: this endpoint needs a same-origin JSON request "
+                "carrying the X-Midge-Token header from the midge page"})
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return self._json(400, {"error": "bad Content-Length"})
+        if n < 0 or n > self.MAX_BODY:
+            return self._json(413, {"error": "request body too large"})
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception:

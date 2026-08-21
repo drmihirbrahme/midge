@@ -21,6 +21,7 @@ Also usable as a library:  from doctor import analyze
 """
 from __future__ import annotations
 import json
+import re
 import os
 import shutil
 import sys
@@ -33,6 +34,12 @@ import midgepack as mp
 from spec_from_hf import spec_from_hf, Unsupported
 
 GiB = 1 << 30
+
+# A Hugging Face repo id: owner/name, both restricted to the characters the
+# Hub actually allows. Anything else is treated as a local path.
+_HF_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}"
+                         r"/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+_MAX_CONFIG_BYTES = 4 << 20
 
 
 # ---------------------------------------------------------- the config
@@ -47,9 +54,19 @@ def fetch_config(source: str) -> tuple[dict, dict | None]:
         if spec:
             return {}, spec
         raise FileNotFoundError(f"no config.json or spec.json in {source}")
+    # F14: `source` is interpolated into a URL and the response was read
+    # unbounded. Require a real repo id, and cap what we will read.
+    if not _HF_REPO_RE.fullmatch(source):
+        raise ValueError(
+            f"{source!r} is neither an existing local directory nor a Hugging "
+            "Face repo id of the form owner/name")
     url = f"https://huggingface.co/{source}/resolve/main/config.json"
     with urllib.request.urlopen(url, timeout=30) as f:
-        return json.load(f), None
+        raw = f.read(_MAX_CONFIG_BYTES + 1)
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise ValueError(f"config.json for {source} exceeds "
+                         f"{_MAX_CONFIG_BYTES} bytes")
+    return json.loads(raw), None
 
 
 # ---------------------------------------------------------- the device

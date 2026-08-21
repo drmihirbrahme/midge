@@ -50,7 +50,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harmony import Harmony
+from harmony import Harmony, strip_specials
 from engine_client import EngineProc, EngineError
 import midgepack as mp
 
@@ -90,12 +90,13 @@ def tools_developer_text(tools) -> str:
     for t in tools:
         f = t.get("function", t)
         if f.get("description"):
-            L.append(f"// {f['description']}")
+            L.append(f"// {strip_specials(f['description'])}")
         params = f.get("parameters")
+        fname = strip_specials(f.get("name", "tool")) or "tool"
         if params and params.get("properties"):
-            L.append(f"type {f['name']} = (_: {ts_type(params)}) => any;")
+            L.append(f"type {fname} = (_: {ts_type(params)}) => any;")
         else:
-            L.append(f"type {f['name']} = () => any;")
+            L.append(f"type {fname} = () => any;")
         L.append("")
     L.append("} // namespace functions")
     return "\n".join(L)
@@ -113,15 +114,21 @@ def canon(m) -> tuple:
 
 def render_messages(h: Harmony, msgs) -> list:
     """Harmony rendering that understands the OpenAI message shapes an
-    agent sends: tool definitions, assistant tool_calls, tool results."""
+    agent sends: tool definitions, assistant tool_calls, tool results.
+
+    F4: everything interpolated here is untrusted — not only user text but
+    tool *output*, which in an agent loop is whatever a web page or file
+    happened to contain. strip_specials() keeps control-token syntax from
+    being encoded as real control tokens."""
     id2name = {}
     for m in msgs:
         for c in (m.get("tool_calls") or []):
-            id2name[c.get("id")] = c.get("function", {}).get("name", "tool")
+            id2name[c.get("id")] = strip_specials(
+                c.get("function", {}).get("name", "tool"))
     ids = []
     for m in msgs:
-        role = m.get("role", "user")
-        content = m.get("content") or ""
+        role = strip_specials(m.get("role", "user")) or "user"
+        content = strip_specials(m.get("content") or "")
         if role == "_tools":
             ids += h.enc(f"<|start|>developer<|message|>{content}<|end|>")
         elif role == "assistant" and m.get("tool_calls"):
@@ -130,12 +137,14 @@ def render_messages(h: Harmony, msgs) -> list:
                              f"<|message|>{content}<|end|>")
             for c in m["tool_calls"]:
                 f = c.get("function", {})
+                fname = strip_specials(f.get("name", "tool")) or "tool"
+                fargs = strip_specials(f.get("arguments", ""))
                 ids += h.enc(
                     "<|start|>assistant<|channel|>commentary "
-                    f"to=functions.{f.get('name', 'tool')} <|constrain|>json"
-                    f"<|message|>{f.get('arguments', '')}<|call|>")
+                    f"to=functions.{fname} <|constrain|>json"
+                    f"<|message|>{fargs}<|call|>")
         elif role == "tool":
-            name = id2name.get(m.get("tool_call_id"), "tool")
+            name = id2name.get(m.get("tool_call_id"), "tool") or "tool"
             ids += h.enc(f"<|start|>functions.{name} to=assistant"
                          f"<|channel|>commentary<|message|>{content}<|end|>")
         elif role == "assistant":
@@ -443,12 +452,42 @@ class Handler(BaseHTTPRequestHandler):
     S: Session = None            # set at startup
 
     # -- helpers -------------------------------------------------------
+    def _cors(self):
+        """F3: no wildcard. Only an origin the operator named is echoed.
+
+        Browsers are the only clients that send Origin; curl, the openai
+        SDK and agent frameworks do not, so the default of sending no CORS
+        headers at all costs them nothing. `Access-Control-Allow-Origin: *`
+        on an unauthenticated local server let any page the user happened
+        to visit drive the model — and, with --upstream set, spend the
+        operator's API key."""
+        allowed = self.S.args.cors_origin
+        if not allowed:
+            return
+        origin = self.headers.get("Origin")
+        if origin and (allowed == "*" or origin == allowed):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Expose-Headers", "X-Midge-Route")
+
+    def _authed(self) -> bool:
+        """F3: bearer-token check. No key configured = open, as before."""
+        want = self.S.args.api_key
+        if not want:
+            return True
+        got = self.headers.get("Authorization", "")
+        if got.startswith("Bearer "):
+            got = got[7:]
+        # constant-time compare so the key can't be recovered by timing
+        import hmac
+        return hmac.compare_digest(got.strip(), want)
+
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._cors()
         self.end_headers()
         self.wfile.write(body)
 
@@ -458,8 +497,21 @@ class Handler(BaseHTTPRequestHandler):
     UPSTREAM_COOLDOWN = 30.0     # seconds of straight-local after a failure
 
     def _decide_route(self, body):
+        """F3: a request may pin itself *more* private, never less.
+
+        "midge_route" is a privacy control, so honouring "local" from any
+        client is correct — that is the direction that keeps data on the
+        machine. Honouring "cloud"/"auto" is not: it let a caller override
+        the operator's policy and bill the operator's upstream key. Those
+        values now only narrow what the operator already permitted."""
         want = body.pop("midge_route", None)
-        mode = want if want in ("local", "cloud", "auto") else self.S.args.route
+        mode = self.S.args.route
+        if want == "local":
+            return "local"
+        if want in ("cloud", "auto") and mode == "local":
+            return "local"           # operator said local-only; client cannot lift it
+        if want in ("cloud", "auto"):
+            mode = want
         if not self.S.args.upstream:
             return "local"
         if mode == "auto" and time.time() < getattr(self.S, "up_down_until", 0):
@@ -484,7 +536,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._cors()
             self.send_header("X-Midge-Route", "cloud")
             self.end_headers()
             self.close_connection = True
@@ -501,7 +553,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._cors()
             self.send_header("X-Midge-Route", "cloud")
             self.end_headers()
             self.wfile.write(payload)
@@ -512,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         # SSE bodies have no length framing: close delimits the stream
         self.send_header("Connection", "close")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._cors()
         self.end_headers()
         self.close_connection = True
 
@@ -526,14 +578,19 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes --------------------------------------------------------
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, Authorization")
+        self._cors()
+        if self.S.args.cors_origin:
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, Authorization")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    MAX_BODY = 32 << 20          # 32 MiB: generous for chat, bounded for abuse
+
     def do_GET(self):
+        if self.path != "/health" and not self._authed():
+            return self._err(401, "missing or invalid API key")
         if self.path == "/health":
             return self._json(200, {"status": "ok",
                                     "model": self.S.model_name,
@@ -551,8 +608,15 @@ class Handler(BaseHTTPRequestHandler):
         self._err(404, f"no route {self.path}")
 
     def do_POST(self):
+        if not self._authed():
+            return self._err(401, "missing or invalid API key")
         try:
             n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return self._err(400, "bad Content-Length")
+        if n < 0 or n > self.MAX_BODY:
+            return self._err(413, f"request body exceeds {self.MAX_BODY} bytes")
+        try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception as e:
             return self._err(400, f"bad JSON: {e}")
@@ -771,6 +835,16 @@ def main(argv=None):
                          "(502 if upstream fails); auto = relay with transparent "
                          "local fallback. Default: auto if --upstream is set, "
                          "else local. Per-request override: \"midge_route\"")
+    ap.add_argument("--api-key", default=os.environ.get("MIDGE_API_KEY"),
+                    help="require this bearer token on every request "
+                         "(or env MIDGE_API_KEY). Mandatory with --upstream, "
+                         "so relay access is never anonymous.")
+    ap.add_argument("--cors-origin", default=None, metavar="ORIGIN",
+                    help="echo Access-Control-Allow-Origin for this exact "
+                         "origin (e.g. http://localhost:3000). Off by default: "
+                         "non-browser clients never need it, and a wildcard "
+                         "lets any visited page use this server. \"*\" allows "
+                         "all origins — only sensible together with --api-key.")
     ap.add_argument("--system", default="You are a helpful assistant.\n"
                     "Reasoning: low",
                     help="system prompt used when the client sends none")
@@ -779,11 +853,22 @@ def main(argv=None):
         args.route = "auto" if args.upstream else "local"
     if args.route in ("cloud", "auto") and not args.upstream:
         ap.error(f"--route {args.route} requires --upstream")
+    # F3: an anonymous server that can spend a cloud key is the finding.
+    if args.upstream and not args.api_key:
+        ap.error("--upstream requires --api-key (or env MIDGE_API_KEY): without "
+                 "one, anything that can reach this port — including a web page "
+                 "in your browser — can bill your upstream account. Use "
+                 "--api-key \"$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')\"")
+    if args.cors_origin == "*" and not args.api_key:
+        ap.error("--cors-origin '*' requires --api-key: it lets any website "
+                 "read this server's responses")
 
     Handler.S = Session(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[serve] {Handler.S.model_name} on http://{args.host}:{args.port}/v1"
-          f" · ctx {args.ctx} · OpenAI-compatible", file=sys.stderr)
+          f" · ctx {args.ctx} · OpenAI-compatible"
+          f" · auth {'on' if args.api_key else 'off'}"
+          f" · cors {args.cors_origin or 'off'}", file=sys.stderr)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
