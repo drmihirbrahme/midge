@@ -37,8 +37,8 @@ else
   .venv/bin/python -m pip install -q --upgrade pip
   .venv/bin/python -m pip install -r requirements.txt \
     || fail "pip install failed inside .venv (see above)"
-  say "dependencies installed in .venv — run midge with: .venv/bin/python ./midge ..."
-  say "(or activate it once per shell: source .venv/bin/activate)"
+  say "dependencies installed in .venv (your system Python is externally managed)"
+  say "./midge finds .venv on its own — no activation needed"
 fi
 
 say "building the engine"

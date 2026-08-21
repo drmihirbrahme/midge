@@ -20,6 +20,40 @@ import sys
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # clean exit when piped to head/less
 ROOT = os.path.dirname(os.path.abspath(__file__))
+
+def _reexec_into_venv():
+    """Re-exec into ./.venv if the dependencies live there.
+
+    On a PEP 668 system the system Python is externally managed, so
+    install.sh puts the dependencies in a project-local .venv. Without
+    this, `./midge ...` would run under whichever python3 is on PATH,
+    fail to import numpy, and advise running the very pip command that
+    already failed. Set MIDGE_NO_VENV_REEXEC=1 to opt out.
+    """
+    if os.environ.get("MIDGE_NO_VENV_REEXEC"):
+        return
+    import importlib.util
+    try:                                        # cheap: no actual import
+        if importlib.util.find_spec("numpy") is not None:
+            return                              # deps already importable
+    except (ImportError, ValueError):
+        pass
+    venv = os.path.join(ROOT, ".venv")
+    # Compare prefixes, not interpreter paths: a venv's bin/python is a
+    # symlink to the base interpreter, so realpath() makes them look
+    # identical and we would never re-exec.
+    if os.path.realpath(sys.prefix) == os.path.realpath(venv):
+        return                                  # already inside it
+    here = os.path.abspath(__file__)
+    for rel in ("bin/python3", "bin/python", "Scripts/python.exe"):
+        py = os.path.join(venv, rel)
+        if os.path.exists(py):
+            os.environ["MIDGE_NO_VENV_REEXEC"] = "1"   # no re-exec loop
+            os.execv(py, [py, here] + sys.argv[1:])
+
+
+_reexec_into_venv()
+
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from harmony import Harmony  # noqa: E402
 
@@ -32,8 +66,12 @@ def need(*mods):
         except ImportError:
             missing.append(m)
     if missing:
-        die(f"missing Python package(s): {', '.join(missing)}\n"
-            "  install everything with:  pip install -r requirements.txt")
+        hint = "  install everything with:  ./install.sh"
+        if os.path.isdir(os.path.join(ROOT, ".venv")):
+            hint = ("  a .venv exists but is missing them — reinstall with:\n"
+                    f"    {os.path.join(ROOT, '.venv/bin/python')} -m pip install "
+                    f"-r {os.path.join(ROOT, 'requirements.txt')}")
+        die(f"missing Python package(s): {', '.join(missing)}\n" + hint)
 
 
 def die(msg):
