@@ -168,6 +168,7 @@ class Job:
 class State:
     def __init__(self, args):
         self.token = secrets.token_urlsafe(32)   # F5: per-process CSRF token
+        self.serve_key = secrets.token_urlsafe(24)  # bearer key for the spawned API server
         self.args = args
         self.job: Job | None = None
         self.server: subprocess.Popen | None = None
@@ -183,7 +184,8 @@ class State:
             "catalog": load_catalog(),
             "models": local_models(),
             "job": self.job.snapshot() if self.job else None,
-            "server": ({"model": self.server_model, "port": self.server_port}
+            "server": ({"model": self.server_model, "port": self.server_port,
+                        "key": self.serve_key}
                        if self.server and self.server.poll() is None else None),
         }
 
@@ -231,7 +233,7 @@ class State:
             name = self._safe_name(name)
             self.job = Job(name, source)
 
-    def start_server(self, body):
+    def start_server(self, body, page_origin=None):
         with self.lock:
             self.stop_server()
             name = self._safe_name(body.get("model"))
@@ -241,11 +243,18 @@ class State:
             port = int(body.get("port") or 8420)
             if not (1 <= port <= 65535):
                 raise ValueError("port must be 1..65535")
+            # The chat panel runs on the UI's origin and calls the API
+            # server on a *different port*, which is cross-origin — so the
+            # API server must name this page as an allowed origin, and is
+            # locked to a bearer key the page is handed with the port.
+            cmd = [sys.executable, os.path.join(ROOT, "tools/serve.py"), d,
+                   "--port", str(port), "--ctx",
+                   str(body.get("ctx") or self.args.serve_ctx),
+                   "--api-key", self.serve_key]
+            if page_origin:
+                cmd += ["--cors-origin", page_origin]
             self.server = subprocess.Popen(
-                [sys.executable, os.path.join(ROOT, "tools/serve.py"), d,
-                 "--port", str(port), "--ctx",
-                 str(body.get("ctx") or self.args.serve_ctx)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.server_model, self.server_port = name, port
             deadline = time.time() + 60
             import urllib.request
@@ -367,8 +376,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.S.start_setup(body)
                 return self._json(200, {"ok": True})
             if self.path == "/api/serve":
-                port = self.S.start_server(body)
-                return self._json(200, {"ok": True, "port": port})
+                host = self.headers.get("Host")
+                origin = self.headers.get("Origin") or (f"http://{host}" if host else None)
+                port = self.S.start_server(body, page_origin=origin)
+                return self._json(200, {"ok": True, "port": port,
+                                        "key": self.S.serve_key})
             if self.path == "/api/stop_server":
                 self.S.stop_server()
                 return self._json(200, {"ok": True})

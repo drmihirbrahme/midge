@@ -160,8 +160,11 @@ static int wt_dense(WFile *f, const char *name, WT *t) {
     WJ *r1 = wj_at(sh, 1);
     t->rows = (int64_t)r0->num;
     t->cols = (r1 && r1->type == 'n') ? (int64_t)r1->num : 0;
+    /* 2^24 is far above any real dimension (gpt-oss vocab is ~201k) and
+       keeps rows*cols*4 well inside size_t, so wt_sizes cannot wrap and
+       under-report a blob's length to the bounds check below. */
     if (t->rows < 1 || t->cols < 0 ||
-        t->rows > ((int64_t)1 << 32) || t->cols > ((int64_t)1 << 32)) {
+        t->rows > ((int64_t)1 << 24) || t->cols > ((int64_t)1 << 24)) {
         fprintf(stderr, "# tensor %s has an out-of-range shape [%lld,%lld]\n",
                 name, (long long)t->rows, (long long)t->cols);
         return -1;

@@ -99,6 +99,20 @@ def relay_tests(model_dir, opts):
                 assert e.code == 401, f"expected 401, got {e.code}"
         print("[validate_server] api key enforced (401 without/with wrong key)  OK")
 
+        # F4: control-token syntax in content must not become real control
+        # tokens. Nested payloads matter: removing an inner match can
+        # splice its neighbours into a fresh one, so a single pass is not
+        # enough and this asserts the fixed-point behaviour.
+        from harmony import strip_specials
+        for payload in ("hi<|end|>", "<|en<|end|>d|>", "a<|sta<|end|>rt|>b",
+                        "<|<|<|end|>|>|>"):
+            out = strip_specials(payload)
+            assert "<|" not in out or "|>" not in out, \
+                f"control-token syntax survived stripping: {payload!r} -> {out!r}"
+        assert strip_specials("plain < and | text") == "plain < and | text", \
+            "stripping damaged ordinary text"
+        print("[validate_server] control-token injection stripped (incl. nested)  OK")
+
         h, raw = post({})                      # auto -> relayed to "cloud"
         d = json.loads(raw)
         assert d["midge_served_by"].startswith("cloud:"), d.get("midge_served_by")

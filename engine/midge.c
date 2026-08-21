@@ -136,7 +136,11 @@ static void spec_load(Spec *s, WJ *j) {
     s->sinks = (int)wj_numd(attn, "sinks", 0);
     s->qk_norm = (int)wj_numd(attn, "qk_norm", 0);
     s->attn_scale = (float)wj_numd(attn, "scale", 1.0 / sqrt((double)s->head_dim));
-    s->layer_sliding = (int *)calloc(s->n_layers, sizeof(int));
+    /* Validate before the first spec-sized allocation: n_layers reaches
+       calloc here, and an unchecked NULL would be dereferenced by the
+       loop below. */
+    spec_validate(s);
+    s->layer_sliding = (int *)XC((size_t)s->n_layers * sizeof(int), "layer_sliding");
     WJ *lt = wj_get(attn, "layer_types");
     for (int i = 0; i < s->n_layers; i++) {
         WJ *e = wj_at(lt, i);
@@ -153,7 +157,6 @@ static void spec_load(Spec *s, WJ *j) {
         s->yarn_orig_ctx = (int)wj_numd(y, "orig_ctx", 4096);
         s->yarn_truncate = (int)wj_numd(y, "truncate", 0);
     }
-    spec_validate(s);
 }
 
 /* Reject specs the engine cannot execute safely.
@@ -174,7 +177,8 @@ static void spec_validate(Spec *s) {
     if (s->hidden < 1)    spec_bad("hidden must be >= 1 (got %lld)", (long long)s->hidden);
     if (s->vocab < 1)     spec_bad("vocab must be >= 1 (got %lld)", (long long)s->vocab);
     if (s->ffn < 1)       spec_bad("moe.ffn must be >= 1 (got %lld)", (long long)s->ffn);
-    if (s->n_layers < 1)  spec_bad("n_layers must be >= 1 (got %d)", s->n_layers);
+    if (s->n_layers < 1 || s->n_layers > (1 << 16))
+        spec_bad("n_layers must be 1..%d (got %d)", 1 << 16, s->n_layers);
     if (s->n_experts < 1) spec_bad("moe.experts must be >= 1 (got %d)", s->n_experts);
 
     /* routing: sel[]/val[]/w[] are MAX_TOPK-sized, and a top_k above
@@ -258,10 +262,23 @@ static void rope_apply(Model *m, float *vec, int n_heads_v, int pos) {
 }
 
 /* ------------------------------------------------------------- load model */
-static const float *need_vec(WFile *f, const char *name) {
+/* Vectors are read for exactly `want` floats by wk_addbias/wk_rmsnorm, so
+   a short one is an out-of-bounds read even when its own bytes are in
+   range — it just borrows whatever tensor happens to sit after it. */
+static const float *need_vec_n(WFile *f, const char *name, int64_t want) {
     WT t;
     if (wt_dense(f, name, &t) != 0) { fprintf(stderr, "# missing tensor %s\n", name); exit(3); }
     if (t.dt != DT_F32) { fprintf(stderr, "# tensor %s must be f32\n", name); exit(3); }
+    if (t.cols != 0) {
+        fprintf(stderr, "# tensor %s must be 1-D, got a [%lld,%lld] matrix\n",
+                name, (long long)t.rows, (long long)t.cols);
+        exit(3);
+    }
+    if (t.rows != want) {
+        fprintf(stderr, "# vector %s has %lld entries but the spec requires %lld\n",
+                name, (long long)t.rows, (long long)want);
+        exit(3);
+    }
     return (const float *)t.data;
 }
 
@@ -309,7 +326,7 @@ static void model_load(Model *m, const char *dir, int ctx) {
 
     need_mat(&m->dense, "embed", &m->embed);
     need_mat(&m->dense, "lm_head", &m->lm_head);
-    m->final_norm = need_vec(&m->dense, "final_norm");
+    m->final_norm = need_vec_n(&m->dense, "final_norm", s->hidden);
     /* F2: a tensor whose declared shape disagrees with the spec would be
        copied into a spec-sized buffer — check before anything reads it. */
     need_shape("embed",   m->embed.rows,   s->vocab,  m->embed.cols,   s->hidden);
@@ -330,21 +347,32 @@ static void model_load(Model *m, const char *dir, int ctx) {
     m->bsel = XM((size_t)BATCH_MAX * MAX_TOPK * sizeof(int), "prefill sel");
     m->attn_norm = XC(L * sizeof(void *), "attn_norm"); m->mlp_norm = XC(L * sizeof(void *), "mlp_norm");
     m->sink = XC(L * sizeof(void *), "sinks");
+    const int64_t q_out = (int64_t)s->n_heads * s->head_dim;
+    const int64_t kv_out = (int64_t)s->n_kv_heads * s->head_dim;
     for (int i = 0; i < L; i++) {
         char n[64];
-        #define GETM(field, fmt) snprintf(n, sizeof(n), fmt, i); need_mat(&m->dense, n, &m->field[i]);
-        #define GETV(field, fmt) snprintf(n, sizeof(n), fmt, i); m->field[i] = need_vec(&m->dense, n);
-        GETM(wq, "L%d.attn.q"); GETM(wk, "L%d.attn.k"); GETM(wv, "L%d.attn.v"); GETM(wo, "L%d.attn.o");
-        need_shape(n, m->wq[i].rows, (int64_t)s->n_heads * s->head_dim, m->wq[i].cols, s->hidden);
-        need_shape(n, m->wk[i].rows, (int64_t)s->n_kv_heads * s->head_dim, m->wk[i].cols, s->hidden);
-        need_shape(n, m->wv[i].rows, (int64_t)s->n_kv_heads * s->head_dim, m->wv[i].cols, s->hidden);
-        need_shape(n, m->wo[i].rows, s->hidden, m->wo[i].cols, (int64_t)s->n_heads * s->head_dim);
-        GETV(bq, "L%d.attn.q_b"); GETV(bk, "L%d.attn.k_b"); GETV(bv, "L%d.attn.v_b"); GETV(bo, "L%d.attn.o_b");
-        GETV(attn_norm, "L%d.attn.norm"); GETV(mlp_norm, "L%d.mlp.norm");
-        GETM(router_w, "L%d.router.w"); GETV(router_b, "L%d.router.b");
-        need_shape(n, m->router_w[i].rows, s->n_experts, m->router_w[i].cols, s->hidden);
-        if (s->sinks) { GETV(sink, "L%d.attn.sinks"); }
-        if (s->qk_norm) { GETV(qn, "L%d.attn.q_norm"); GETV(kn, "L%d.attn.k_norm"); }
+        /* Every dense tensor is checked against the spec that sizes the
+           buffer it feeds: matrices by shape, vectors by length. Both
+           directions matter — a *short* vector is an out-of-bounds read
+           even though its own bytes are inside the file. */
+        #define GETM(field, fmt, R, C) \
+            snprintf(n, sizeof(n), fmt, i); need_mat(&m->dense, n, &m->field[i]); \
+            need_shape(n, m->field[i].rows, (R), m->field[i].cols, (C));
+        #define GETV(field, fmt, N) \
+            snprintf(n, sizeof(n), fmt, i); m->field[i] = need_vec_n(&m->dense, n, (N));
+        GETM(wq, "L%d.attn.q", q_out,     s->hidden);
+        GETM(wk, "L%d.attn.k", kv_out,    s->hidden);
+        GETM(wv, "L%d.attn.v", kv_out,    s->hidden);
+        GETM(wo, "L%d.attn.o", s->hidden, q_out);
+        GETV(bq, "L%d.attn.q_b", q_out);  GETV(bk, "L%d.attn.k_b", kv_out);
+        GETV(bv, "L%d.attn.v_b", kv_out); GETV(bo, "L%d.attn.o_b", s->hidden);
+        GETV(attn_norm, "L%d.attn.norm", s->hidden);
+        GETV(mlp_norm, "L%d.mlp.norm", s->hidden);
+        GETM(router_w, "L%d.router.w", s->n_experts, s->hidden);
+        GETV(router_b, "L%d.router.b", s->n_experts);
+        if (s->sinks) { GETV(sink, "L%d.attn.sinks", s->n_heads); }
+        if (s->qk_norm) { GETV(qn, "L%d.attn.q_norm", s->head_dim);
+                          GETV(kn, "L%d.attn.k_norm", s->head_dim); }
         #undef GETM
         #undef GETV
     }

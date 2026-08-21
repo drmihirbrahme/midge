@@ -18,10 +18,21 @@ SPECIAL_RE = re.compile(r"<\|[^|<>]{0,64}\|>")
 
 
 def strip_specials(text) -> str:
-    """Remove harmony/tokenizer control-token syntax from untrusted text."""
+    """Remove harmony/tokenizer control-token syntax from untrusted text.
+
+    Substituting once is not enough: removing an inner match can splice
+    its neighbours into a fresh one, so `<|en<|end|>d|>` would collapse
+    to a live `<|end|>`. Repeat to a fixed point. Each pass strictly
+    shortens the string, so this terminates.
+    """
     if text is None:
         return ""
-    return SPECIAL_RE.sub("", text if isinstance(text, str) else str(text))
+    s = text if isinstance(text, str) else str(text)
+    while True:
+        out = SPECIAL_RE.sub("", s)
+        if out == s:
+            return out
+        s = out
 
 
 class Harmony:

@@ -147,7 +147,7 @@ a{color:var(--amber2)}
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-let state = null, picked = null, servePort = null;
+let state = null, picked = null, servePort = null, serveKey = null;
 
 async function api(path, body){
   // the server injects <meta name="midge-token"> into this page; every
@@ -193,7 +193,8 @@ async function refresh(){
     (state.server ? ` · serving <b>${state.server.model}</b> :${state.server.port}` : "");
   renderCards();
   if (state.job && !state.job.done) { showProgress(); pollJob(); }
-  if (state.server) { servePort = state.server.port; showChat(state.server.model); }
+  if (state.server) { servePort = state.server.port; serveKey = state.server.key;
+                      showChat(state.server.model); }
 }
 
 function showProgress(){ $("progress").classList.remove("hidden"); }
@@ -221,7 +222,7 @@ async function pollJob(){
 async function launchServe(model){
   try{
     const r = await api("/api/serve", {model});
-    servePort = r.port;
+    servePort = r.port; serveKey = r.key;
     showChat(model);
   } catch(e){ alert("could not start server: " + e.message); }
 }
@@ -245,7 +246,8 @@ async function send(){
   a.append(think, body);
   try{
     const r = await fetch(`http://127.0.0.1:${servePort}/v1/chat/completions`, {
-      method:"POST", headers:{"Content-Type":"application/json"},
+      method:"POST", headers:{"Content-Type":"application/json",
+                              "Authorization": "Bearer " + serveKey},
       body: JSON.stringify({model:"midge", stream:true, messages:history})});
     const rd = r.body.getReader(), dec = new TextDecoder();
     let buf = "";

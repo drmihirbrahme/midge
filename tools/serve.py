@@ -39,6 +39,7 @@ CLI (tools/harmony.py); engine access via tools/engine_client.py.
 """
 from __future__ import annotations
 import argparse
+import hmac
 import json
 import urllib.request
 import os
@@ -479,7 +480,6 @@ class Handler(BaseHTTPRequestHandler):
         if got.startswith("Bearer "):
             got = got[7:]
         # constant-time compare so the key can't be recovered by timing
-        import hmac
         return hmac.compare_digest(got.strip(), want)
 
     def _json(self, code, obj):

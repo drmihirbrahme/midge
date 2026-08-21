@@ -185,9 +185,28 @@ def main():
                            "messages": [{"role": "user", "content": "hi"}]})
         rq = urllib.request.Request(
             f"http://127.0.0.1:{sport}/v1/chat/completions",
-            data=body.encode(), headers={"Content-Type": "application/json"})
+            data=body.encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + r["key"]})
         raw = urllib.request.urlopen(rq, timeout=120).read().decode()
         assert "data:" in raw and "[DONE]" in raw
+        # The chat panel lives on the UI's origin and calls the API server
+        # on a different port, so that hop is cross-origin: the spawned
+        # server must name this page as an allowed origin, or a real
+        # browser blocks the reply. urllib ignores CORS, so assert the
+        # header explicitly rather than trusting a successful request.
+        page_origin = f"http://127.0.0.1:{port}"
+        o2 = urllib.request.Request(
+            f"http://127.0.0.1:{sport}/v1/chat/completions", method="OPTIONS",
+            headers={"Origin": page_origin,
+                     "Access-Control-Request-Method": "POST"})
+        with urllib.request.urlopen(o2, timeout=5) as f:
+            assert f.headers.get("Access-Control-Allow-Origin") == page_origin, \
+                ("the UI-spawned server must allow the UI origin, else the "
+                 "chat panel is blocked by the browser; got "
+                 f"{f.headers.get('Access-Control-Allow-Origin')!r}")
+        assert r.get("key"), "/api/serve must hand the page the server's bearer key"
+        print("[validate_ui] serve handoff: origin allowed, key issued       OK")
         print("[validate_ui] serve handoff + no-wildcard CORS + chat     OK")
         req(base, "/api/stop_server", {})
 

@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 TMP = os.path.join(ROOT, ".test-tmp")
 WORK = os.path.join(TMP, "malformed")
-ENGINE = os.path.join(ROOT, "midged")
+ENGINE = os.environ.get("MIDGE_ENGINE") or os.path.join(ROOT, "midged")
 TIMEOUT = 30
 
 
@@ -121,6 +121,22 @@ def cases(good: str):
              lambda h: h["tensors"]["embed"].__setitem__("dt", "not-a-dtype"))), run),
         ("F8", "100k-deep nested JSON header",
          variant("deep_json", good, deep_nesting()), run),
+        # A *short* vector is in-bounds for its own bytes but the engine
+        # reads spec-many floats from it, so it silently borrows whatever
+        # tensor sits next in the file. These accepted cleanly until the
+        # length check landed.
+        ("F2", "bias vector shorter than the spec",
+         variant("short_bias", good, patch_header(
+             lambda h: h["tensors"]["L0.attn.q_b"].__setitem__("shape", [1]))), run),
+        ("F2", "final_norm shorter than hidden",
+         variant("short_norm", good, patch_header(
+             lambda h: h["tensors"]["final_norm"].__setitem__("shape", [1]))), run),
+        ("F2", "router bias shorter than the expert count",
+         variant("short_router_b", good, patch_header(
+             lambda h: h["tensors"]["L0.router.b"].__setitem__("shape", [1]))), run),
+        ("F2", "a matrix supplied where a vector is required",
+         variant("vec_is_matrix", good, patch_header(
+             lambda h: h["tensors"]["final_norm"].__setitem__("shape", [8, 8]))), run),
         # F7 is an input bug, not a container bug: a good model, bad stdin.
         ("F7", "non-numeric token id must not hang",
          good, "ids: abc\nquit\n"),
